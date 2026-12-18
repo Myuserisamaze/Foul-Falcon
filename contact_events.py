@@ -41,8 +41,8 @@ class ContactEvents:
         self.pairs = {}
         self.last_time = None
 
-    def update(self, now, visible, contacts):
-        """contacts maps ordered ID pairs to the currently eligible offender IDs."""
+    def update(self, now, visible, contacts, uncertain=()):
+        """Map ordered ID pairs to eligible offenders. Uncertain pairs use sorted IDs."""
         if self.last_time is not None and now <= self.last_time:
             return []
         gap = self.last_time is not None and now - self.last_time > self.max_gap
@@ -54,7 +54,7 @@ class ContactEvents:
             if pair in contacts:
                 continue
             episode.hits = 0
-            if not visible.issuperset(pair):
+            if not visible.issuperset(pair) or tuple(sorted(pair)) in uncertain:
                 episode.misses = 0
             else:
                 episode.misses += 1
