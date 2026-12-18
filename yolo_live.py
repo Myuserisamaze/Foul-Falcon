@@ -9,17 +9,23 @@ import torch
 import numpy as np
 from penalty_engine import PenaltyEngine
 from stable_robot_ids import StableRobotTracker
+from contact_events import ContactEvents, advance_phase
 
 cv2.setNumThreads(0)
 torch.set_num_threads(3)
 
-MODEL_PATH = "models/frc_ref_yolo26s_final.pt"
+PROJECT_DIR = os.path.dirname(os.path.abspath(__file__))
+MODEL_PATH = os.path.join(PROJECT_DIR, "models", "frc_ref_yolo26s_final.pt")
+if not os.path.isfile(MODEL_PATH):
+    MODEL_PATH = os.path.join(PROJECT_DIR, "frc_ref_yolo26s_final.pt")
+DEVICE = 0 if torch.cuda.is_available() else "cpu"
 model = YOLO(MODEL_PATH)
 penalties = PenaltyEngine()
 
-source = input("Enter video source. Type \"camera\" or paste YouTube/Twitch URL: ").strip()
+source = input('Enter "camera", a video file path, or a YouTube/Twitch URL: ').strip().strip('"')
+live = source.lower() == "camera"
 
-if source.lower() == "camera":
+if live:
     camera = cv2.VideoCapture(0)
     camera.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
     camera.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
@@ -144,7 +150,8 @@ red_tower = None
 
 paused = False
 last_frame = None
-match_pause_start = None
+paused_seconds = 0.0
+match_now = 0.0
 
 
 CONTACT_GAP_PX = 4
@@ -171,7 +178,7 @@ last_contact_result_token = None
 
 ENDGAME_CONTACT_FRAMES_REQUIRED = 3
 contact_debug = False
-endgame_contact_memory = {}
+endgame_contacts = ContactEvents(confirm=ENDGAME_CONTACT_FRAMES_REQUIRED)
 
 
 foul_totals = {
@@ -213,7 +220,7 @@ next_debug_robot_tid = -1000
 
 AUTO_CONTACT_FRAMES_REQUIRED = 3
 AUTO_CONTACT_RELEASE_FRAMES_REQUIRED = 3
-auto_contact_memory = {}
+auto_contacts = ContactEvents(AUTO_CONTACT_FRAMES_REQUIRED, AUTO_CONTACT_RELEASE_FRAMES_REQUIRED)
 
 
 FIELD_LENGTH_IN = 651.2
@@ -373,7 +380,7 @@ def resize_debug_robot(robot, width_change, height_change):
     print(f"DEBUG ROBOT SIZE: {new_width}x{new_height}")
 
 
-def report_foul(alliance, severity, description):
+def report_foul(alliance, severity, description, *, offender=None, affected=None):
     severity = severity.upper()
 
     if severity not in foul_totals[alliance]:
@@ -381,16 +388,20 @@ def report_foul(alliance, severity, description):
 
     foul_totals[alliance][severity] += 1
 
+    event_time = match_now if offender is None else yolo_last_result_time
     entry = {
         "alliance": alliance,
         "severity": severity,
         "description": description,
         "phase": match_phase,
-        "time": time.time()
+        "time": time.time(),
+        "offender_tid": offender,
+        "affected_tid": affected,
+        "source_seconds": event_time,
+        "phase_seconds": event_time - phase_start_time if phase_start_time is not None else 0.0,
     }
 
     foul_log.append(entry)
-
 
     foul_announcements.append({
         "alliance": alliance,
@@ -471,9 +482,13 @@ def print_foul_report(title):
     else:
         print("Violations:")
         for index, entry in enumerate(foul_log, start=1):
+            tracks = ""
+            if entry["offender_tid"] is not None:
+                tracks = f" | tracks {entry['offender_tid']} -> {entry['affected_tid']}"
             print(
                 f"{index}. {entry['alliance']} {entry['severity']} "
-                f"{entry['description']} during {entry['phase']}"
+                f"{entry['description']} during {entry['phase']} +{entry['phase_seconds']:.2f}s "
+                f"(source {entry['source_seconds']:.2f}s){tracks}"
             )
 
     print("=================================")
@@ -553,10 +568,10 @@ ready_frames = 0
 frame_index = 0
 last_results = None
 
-
 yolo_lock = threading.Lock()
 yolo_input_frame = None
 yolo_input_seq = 0
+yolo_input_timestamp = 0.0
 yolo_output_results = None
 yolo_output_seq = -1
 yolo_output_timestamp = 0.0
@@ -584,6 +599,7 @@ def yolo_worker_loop():
             else:
                 frame_to_process = yolo_input_frame.copy()
                 seq_to_process = yolo_input_seq
+                capture_time = yolo_input_timestamp
                 yolo_worker_busy = True
 
         if frame_to_process is None:
@@ -596,7 +612,7 @@ def yolo_worker_loop():
                 yolo_frame,
                 imgsz=YOLO_IMAGE_SIZE,
                 conf=CONFIDENCE_THRESHOLD,
-                device=0,
+                device=DEVICE,
                 verbose=False
             )
 
@@ -605,7 +621,7 @@ def yolo_worker_loop():
             with yolo_lock:
                 yolo_output_results = results
                 yolo_output_seq = seq_to_process
-                yolo_output_timestamp = time.time()
+                yolo_output_timestamp = capture_time
 
             last_processed_seq = seq_to_process
 
@@ -617,8 +633,9 @@ def yolo_worker_loop():
                 yolo_worker_busy = False
 
 
-yolo_thread = threading.Thread(target=yolo_worker_loop, daemon=True)
-yolo_thread.start()
+if live:
+    yolo_thread = threading.Thread(target=yolo_worker_loop, daemon=True)
+    yolo_thread.start()
 
 
 def robot_touches_rotated_tower(robot, tower, gap):
@@ -682,7 +699,7 @@ def robot_contact_metrics(robot_a, robot_b):
     return False, max((ratio for _, ratio in scores), default=0.0)
 
 
-def confirm_contact_pairs(raw_pairs, result_token):
+def confirm_contact_pairs(raw_pairs, result_token, now):
     global last_contact_result_token
 
     if result_token is not last_contact_result_token:
@@ -699,7 +716,7 @@ def confirm_contact_pairs(raw_pairs, result_token):
         contact_pair_hit_streaks.update(next_streaks)
         last_contact_result_token = result_token
 
-    fresh = inference_is_fresh(time.time())
+    fresh = inference_is_fresh(now)
     return [
         (first, second)
         for first, second in raw_pairs
@@ -1321,51 +1338,29 @@ def robot_completely_across_center(robot):
     return side == -own_side
 
 
-def update_auto_contact_fouls(opposing_contact_pairs):
-    if not in_auto:
-        auto_contact_memory.clear()
-        return
-
-    seen_pair_keys = set()
-
-    for robot_a, robot_b in opposing_contact_pairs:
-        pair_key = tuple(sorted((robot_a["tid"], robot_b["tid"])))
-        seen_pair_keys.add(pair_key)
-
-        data = auto_contact_memory.setdefault(pair_key, {
-            "contact_frames": 0,
-            "release_frames": 0,
-            "fouled_offenders": set(),
-        })
-
-        data["contact_frames"] += 1
-        data["release_frames"] = 0
-
-        if data["contact_frames"] < AUTO_CONTACT_FRAMES_REQUIRED:
-            continue
-
-        for offender in (robot_a, robot_b):
-            if offender["tid"] in data["fouled_offenders"]:
-                continue
-            if not robot_completely_across_center(offender):
-                continue
-
+def update_contact_fouls(robots, pairs, now):
+    by_id = {robot["tid"]: robot for robot in robots}
+    visible = set(by_id)
+    contacts = {}
+    if in_auto:
+        for a, b in pairs:
+            key = tuple(sorted((a["tid"], b["tid"])))
+            contacts[key] = [r["tid"] for r in (a, b) if robot_completely_across_center(r)]
+        for pair, offender in auto_contacts.update(now, visible, contacts):
             report_foul(
-                alliance_from_label(offender["label"]),
-                "MAJOR",
-                "AUTO CROSS-LINE CONTACT"
+                alliance_from_label(by_id[offender]["label"]), "MAJOR", "AUTO CROSS-LINE CONTACT",
+                offender=offender, affected=pair[1] if offender == pair[0] else pair[0],
             )
-            data["fouled_offenders"].add(offender["tid"])
 
-    for pair_key in list(auto_contact_memory.keys()):
-        if pair_key in seen_pair_keys:
-            continue
-
-        data = auto_contact_memory[pair_key]
-        data["release_frames"] += 1
-
-        if data["release_frames"] >= AUTO_CONTACT_RELEASE_FRAMES_REQUIRED:
-            auto_contact_memory.pop(pair_key, None)
+    elif in_endgame:
+        for a, b in pairs:
+            for protected, opponent in ((a, b), (b, a)):
+                tower = blue_tower if protected["label"] == BLUE_CLASS else red_tower
+                if tower is not None and robot_touches_rotated_tower(protected, tower, gap=0):
+                    contacts[protected["tid"], opponent["tid"]] = [opponent["tid"]]
+        for (protected_id, _), offender in endgame_contacts.update(now, visible, contacts):
+            alliance = alliance_from_label(by_id[offender]["label"])
+            report_foul(alliance, "MAJOR", "ENDGAME TOWER", offender=offender, affected=protected_id)
 
 
 def activate_pin(pinner, pinned, start_time, now):
@@ -1417,7 +1412,7 @@ def freeze_pin_clock(pin, now, reason):
 
 
 def inference_is_fresh(now):
-    return yolo_last_result_time > 0 and 0 <= now - yolo_last_result_time <= YOLO_STALE_RESULT_SEC
+    return 0 <= now - yolo_last_result_time <= YOLO_STALE_RESULT_SEC
 
 
 def update_pin_detection(robots, opposing_contact_pairs, now):
@@ -1427,6 +1422,17 @@ def update_pin_detection(robots, opposing_contact_pairs, now):
         pin_candidate_memory.clear()
         active_pins.clear()
         return
+
+    # A stalled detector provides no evidence for pin or release time.
+    for key, pin in list(active_pins.items()):
+        gap = now - pin["last_update"]
+        if gap > PIN_UNCERTAIN_TIMEOUT_SEC:
+            del active_pins[key]
+        elif gap > YOLO_STALE_RESULT_SEC or pin.get("pause_reason"):
+            freeze_pin_clock(pin, now, "OBSERVATION GAP")
+    for key, candidate in list(pin_candidate_memory.items()):
+        if now - candidate["last_seen"] > PIN_CANDIDATE_LOST_GRACE_SEC:
+            del pin_candidate_memory[key]
 
     robots_by_tid = {robot["tid"]: robot for robot in robots}
     update_robot_field_history(robots, now)
@@ -1567,7 +1573,8 @@ def update_pin_detection(robots, opposing_contact_pairs, now):
             report_foul(
                 alliance_from_label(pin["pinner_label"]),
                 "MINOR",
-                "G418 PIN"
+                "G418 PIN",
+                offender=pin["pinner_tid"], affected=pin["pinned_tid"],
             )
             pin["minor_given"] = True
 
@@ -1581,7 +1588,8 @@ def update_pin_detection(robots, opposing_contact_pairs, now):
             report_foul(
                 alliance_from_label(pin["pinner_label"]),
                 "MAJOR",
-                "G418 EXTENDED PIN"
+                "G418 EXTENDED PIN",
+                offender=pin["pinner_tid"], affected=pin["pinned_tid"],
             )
             pin["majors_given"] += 1
 
@@ -1698,28 +1706,6 @@ def draw_contact_debug_overlay(frame, robots, contact_pairs):
             2
         )
 
-def contact_confirmed(contact_key):
-    now = time.time()
-
-    data = endgame_contact_memory.get(
-        contact_key,
-        {
-            "count": 0,
-            "last_seen": 0,
-            "last_foul": 0
-        }
-    )
-
-    if now - data["last_seen"] > 0.35:
-        data["count"] = 0
-
-    data["count"] += 1
-    data["last_seen"] = now
-
-    endgame_contact_memory[contact_key] = data
-
-    return data["count"] >= ENDGAME_CONTACT_FRAMES_REQUIRED
-
 def get_alliance_at_point(x, y, center_x, center_angle, blue_right):
     if center_x is None:
         return "BLUE" if blue_right else "RED"
@@ -1738,14 +1724,20 @@ cv2.setMouseCallback(WINDOW_NAME, field_mouse_callback)
 load_field_calibration()
 
 window_started = False
+live_origin = time.monotonic()
+frame_time = 0.0
 while True:
     if not paused or last_frame is None:
         ret, frame = camera.read()
         if not ret:
             break
 
-        if source.lower() == "camera":
+        if live:
+            frame_time = time.monotonic() - live_origin - paused_seconds
             frame = cv2.flip(frame, 1)
+        else:
+            frame_time = camera.get_position_seconds()
+        frame_index += 1
 
         last_frame = frame.copy()
     else:
@@ -1761,28 +1753,26 @@ while True:
     current_frame_height = h
     annotated = frame.copy()
 
-    frame_index += 1
-
-    if last_results is None:
+    match_now = frame_time
+    sample_due = not paused and frame_index % RUN_YOLO_EVERY_N_FRAMES == 0
+    # Recorded footage samples a fixed set of frames even on slow hardware.
+    if last_results is None or (not live and sample_due):
 
         yolo_frame = np.ascontiguousarray(frame)
         last_results = model(
             yolo_frame,
             imgsz=YOLO_IMAGE_SIZE,
             conf=CONFIDENCE_THRESHOLD,
-            device=0,
+            device=DEVICE,
             verbose=False
         )
         last_results = [r.cpu() for r in last_results]
-        yolo_last_result_time = time.time()
-        results = last_results
-
-    else:
-
-
-        if frame_index % RUN_YOLO_EVERY_N_FRAMES == 0:
+        yolo_last_result_time = frame_time
+    elif live and not paused:
+        if sample_due:
             with yolo_lock:
                 if not yolo_worker_busy:
+                    yolo_input_timestamp = frame_time
                     yolo_input_frame = frame.copy()
                     yolo_input_seq += 1
 
@@ -1793,7 +1783,7 @@ while True:
                 yolo_last_result_time = yolo_output_timestamp
                 last_yolo_used_seq = yolo_output_seq
 
-        results = last_results
+    results = last_results
 
     penalties.clear_frame()
 
@@ -1801,63 +1791,22 @@ while True:
     red_touch_count = 0
 
 
-    in_auto = False
-    in_waiting = False
-    in_transition = False
-    in_shifts = False
-    in_endgame = False
-    phase_time_remaining = 0
+    previous_phase = match_phase
+    match_phase, phase_start_time, phase_time_remaining = advance_phase(
+        match_phase, phase_start_time, match_now, phase_durations
+    )
+    if match_phase != previous_phase:
+        auto_contacts.clear()
+        endgame_contacts.clear()
+        if match_phase == "MATCH_OVER" and not match_reported:
+            print_foul_report("FINAL FOUL REPORT")
+            match_reported = True
 
-    if phase_start_time is not None and match_phase in phase_durations:
-        match_now = time.time()
-
-        if paused and match_pause_start is not None:
-            match_now = match_pause_start
-
-        elapsed = match_now - phase_start_time
-        duration = phase_durations.get(match_phase, 0)
-        phase_time_remaining = max(0.0, duration - elapsed)
-
-        if match_phase == "AUTO":
-            if elapsed < duration:
-                in_auto = True
-            else:
-                match_phase = "WAITING"
-                phase_start_time = time.time()
-
-        elif match_phase == "WAITING":
-            if elapsed < duration:
-                in_waiting = True
-            else:
-                match_phase = "TRANSITION"
-                phase_start_time = time.time()
-
-        elif match_phase == "TRANSITION":
-            if elapsed < duration:
-                in_transition = True
-            else:
-                match_phase = "SHIFTS"
-                phase_start_time = time.time()
-
-        elif match_phase == "SHIFTS":
-            if elapsed < duration:
-                in_shifts = True
-            else:
-                match_phase = "ENDGAME"
-                phase_start_time = time.time()
-
-        elif match_phase == "ENDGAME":
-            if elapsed < duration:
-                in_endgame = True
-            else:
-
-                match_phase = "MATCH_OVER"
-                phase_start_time = None
-                state = ""
-
-                if not match_reported:
-                    print_foul_report("FINAL FOUL REPORT")
-                    match_reported = True
+    in_auto = match_phase == "AUTO"
+    in_waiting = match_phase == "WAITING"
+    in_transition = match_phase == "TRANSITION"
+    in_shifts = match_phase == "SHIFTS"
+    in_endgame = match_phase == "ENDGAME"
 
     contact_debug_pairs = []
 
@@ -1879,7 +1828,8 @@ while True:
             "x1": tx1, "y1": ty1, "x2": tx2, "y2": ty2,
             "cx": (tx1 + tx2) // 2, "cy": (ty1 + ty2) // 2
         })
-    if results is not last_tracked_yolo_result:
+    new_observation = results is not last_tracked_yolo_result
+    if new_observation:
         cached_tracking_ids = stable_tracker.update(tracking_candidates, frame_index)
         last_tracked_yolo_result = results
     id_for_next_detection = iter(cached_tracking_ids)
@@ -2001,84 +1951,21 @@ while True:
                 opposing_contact_pairs.append((robot_a, robot_b))
 
 
-    opposing_contact_pairs = confirm_contact_pairs(opposing_contact_pairs, results)
+    opposing_contact_pairs = confirm_contact_pairs(opposing_contact_pairs, results, match_now)
     contact_debug_pairs = list(opposing_contact_pairs)
 
-
-    update_auto_contact_fouls(opposing_contact_pairs)
-
-
-    logic_now = match_pause_start if paused and match_pause_start is not None else time.time()
-    update_pin_detection(robots, opposing_contact_pairs, logic_now)
-
-
-    if in_endgame:
-        tower_list = [
-            ("BLUE", blue_tower),
-            ("RED", red_tower)
-        ]
-
-        for tower_alliance, tower in tower_list:
-            if tower is None:
-                continue
-
-            tower_rect = rect_from_center(
-                tower["x"],
-                tower["y"],
-                tower_width,
-                tower_height
-            )
-
-            protected_class = BLUE_CLASS if tower_alliance == "BLUE" else RED_CLASS
-            opponent_class = RED_CLASS if tower_alliance == "BLUE" else BLUE_CLASS
-
-            for protected_robot in robots:
-                if protected_robot["label"] != protected_class:
-                    continue
-
-                if not robot_touches_rotated_tower(protected_robot, tower):
-                    continue
-
-                for opponent_robot in robots:
-                    if opponent_robot["tid"] == protected_robot["tid"]:
-                        continue
-
-                    if opponent_robot["label"] != opponent_class:
-                        continue
-
-                    if not robots_touch_for_foul(protected_robot, opponent_robot):
-                        continue
-
-                    contact_key = (
-                        tower_alliance,
-                        protected_robot["tid"],
-                        opponent_robot["tid"]
-                    )
-
-                    if not contact_confirmed(contact_key):
-                        continue
-
-                    data = endgame_contact_memory[contact_key]
-                    now = time.time()
-
-                    if now - data.get("last_foul", 0) <= 1.0:
-                        continue
-
-                    data["last_foul"] = now
-
-                    if tower_alliance == "BLUE":
-                        red_endgame_fouls += 1
-                        report_foul("RED", "MAJOR", "ENDGAME TOWER")
-                    else:
-                        blue_endgame_fouls += 1
-                        report_foul("BLUE", "MAJOR", "ENDGAME TOWER")
+    # Never count a redraw, a paused frame, or a late result from a prior phase.
+    fresh_sample = new_observation and not paused and inference_is_fresh(match_now)
+    if fresh_sample and (phase_start_time is None or yolo_last_result_time >= phase_start_time):
+        update_contact_fouls(robots, opposing_contact_pairs, yolo_last_result_time)
+        update_pin_detection(robots, opposing_contact_pairs, yolo_last_result_time)
 
 
     blue_count = blue_touch_count + sim_blue
     red_count = red_touch_count + sim_red
 
 
-    if not override and match_phase == "PREMATCH" and blue_line_x is not None and red_line_x is not None:
+    if fresh_sample and not override and match_phase == "PREMATCH" and blue_line_x is not None and red_line_x is not None:
         if blue_count == 3 and red_count == 3:
             ready_frames += 1
         else:
@@ -2403,6 +2290,8 @@ while True:
             success, seek_frame = camera.seek_relative(-5)
             if success:
                 last_frame = seek_frame.copy()
+                frame_time = camera.get_position_seconds()
+                frame_index = 1
                 last_results = None
                 reset_track_memory()
                 print("BACK 5 SECONDS")
@@ -2414,6 +2303,8 @@ while True:
             success, seek_frame = camera.seek_relative(5)
             if success:
                 last_frame = seek_frame.copy()
+                frame_time = camera.get_position_seconds()
+                frame_index = 1
                 last_results = None
                 reset_track_memory()
                 print("FORWARD 5 SECONDS")
@@ -2425,6 +2316,8 @@ while True:
             success, seek_frame = camera.restart()
             if success:
                 last_frame = seek_frame.copy()
+                frame_time = camera.get_position_seconds()
+                frame_index = 1
                 last_results = None
                 reset_track_memory()
                 print("VIDEO RESTART")
@@ -2436,38 +2329,10 @@ while True:
             camera.set_paused(paused)
 
         if paused:
-            match_pause_start = time.time()
+            pause_started = time.monotonic()
             print("PAUSED")
         else:
-            if match_pause_start is not None:
-                pause_duration = time.time() - match_pause_start
-
-                if phase_start_time is not None:
-                    phase_start_time += pause_duration
-
-
-                for pin in active_pins.values():
-                    pin["last_update"] += pause_duration
-                    if pin.get("a_since") is not None:
-                        pin["a_since"] += pause_duration
-                    if pin.get("b_since") is not None:
-                        pin["b_since"] += pause_duration
-                    if pin.get("missing_since") is not None:
-                        pin["missing_since"] += pause_duration
-                    if pin.get("uncertain_since") is not None:
-                        pin["uncertain_since"] += pause_duration
-
-                for candidate in pin_candidate_memory.values():
-                    candidate["since"] += pause_duration
-                    candidate["last_seen"] += pause_duration
-
-                for tid, history in robot_field_history.items():
-                    robot_field_history[tid] = [
-                        (sample_time + pause_duration, x, y)
-                        for sample_time, x, y in history
-                    ]
-
-            match_pause_start = None
+            paused_seconds += time.monotonic() - pause_started
             print("PLAYING")
 
     elif key == 9:
@@ -2654,10 +2519,12 @@ while True:
     elif key == ord('e') or key == ord('E'):
         if blue_line_x is not None and red_line_x is not None and center_line_x is not None:
             match_phase = "ENDGAME"
-            phase_start_time = time.time()
-
-            if paused:
-                match_pause_start = phase_start_time
+            phase_start_time = match_now
+            endgame_contacts.clear()
+            match_reported = False
+            pin_candidate_memory.clear()
+            active_pins.clear()
+            robot_field_history.clear()
 
             print("ENDGAME TEST START")
         else:
@@ -2834,16 +2701,12 @@ while True:
         phase_start_time = None
         ready_frames = 0
         override = False
-        match_pause_start = None
 
         sim_blue = 0
         sim_red = 0
 
-        blue_endgame_fouls = 0
-        red_endgame_fouls = 0
-
-        endgame_contact_memory.clear()
-        auto_contact_memory.clear()
+        endgame_contacts.clear()
+        auto_contacts.clear()
         pin_candidate_memory.clear()
         active_pins.clear()
         robot_field_history.clear()
@@ -2883,8 +2746,8 @@ while True:
         override = False
         blue_tower = None
         red_tower = None
-        endgame_contact_memory.clear()
-        auto_contact_memory.clear()
+        endgame_contacts.clear()
+        auto_contacts.clear()
         pin_candidate_memory.clear()
         active_pins.clear()
         robot_field_history.clear()
@@ -2912,16 +2775,16 @@ while True:
     elif key == ord('p') or key == ord('P'):
         if blue_line_x is not None and red_line_x is not None and center_line_x is not None:
             match_phase = "AUTO"
-            phase_start_time = time.time()
+            phase_start_time = match_now
+            endgame_contacts.clear()
+            match_reported = False
             ready_frames = 0
             override = False
-            auto_contact_memory.clear()
+            auto_contacts.clear()
             pin_candidate_memory.clear()
             active_pins.clear()
             robot_field_history.clear()
 
-            if paused:
-                match_pause_start = phase_start_time
 
             print("MATCH START")
         else:
@@ -2930,16 +2793,16 @@ while True:
     elif key == ord('o') or key == ord('O') or key == ord('0'):
         if blue_line_x is not None and red_line_x is not None and center_line_x is not None:
             match_phase = "AUTO"
-            phase_start_time = time.time()
+            phase_start_time = match_now
+            endgame_contacts.clear()
+            match_reported = False
             ready_frames = 0
             override = False
-            auto_contact_memory.clear()
+            auto_contacts.clear()
             pin_candidate_memory.clear()
             active_pins.clear()
             robot_field_history.clear()
 
-            if paused:
-                match_pause_start = phase_start_time
 
             print("OVERRIDE - MATCH START")
         else:
