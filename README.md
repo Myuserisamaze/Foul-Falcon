@@ -48,10 +48,37 @@ Only URL input requires yt-dlp.
   and affected track IDs. For a camera, source time starts at capture and
   excludes pauses. Track IDs are local to the tracker and can change.
 
+## Occlusion recovery and calibrated contact
+
+Press **;** and click both ends of the far long edge first, then continue
+around the perimeter to the two near corners. Keep the camera fixed and recalibrate after a zoom, crop, resolution change or
+camera move. Press **H** for contact diagnostics. Confirmed pairs show the
+estimated gap in inches or the pixel overlap used by the fallback.
+
+- The tracker uses elapsed source time, velocity, predicted box overlap, size
+  and a small color histogram from the same inference image. It extrapolates
+  for up to 0.7 seconds and retires IDs after 1.5 seconds without a match.
+  Motion predictions only help match real detections. After a longer gap a
+  robot can receive a new ID, which can split a continuous event.
+- Gray AUX boxes mark possible merges, duplicates or overflow detections.
+  They stay visible but do not contribute to readiness, contacts or pins.
+  When all three primary slots are occupied, a real robot with an ambiguous
+  match may be excluded until a slot becomes available.
+- With a valid calibration, the app projects the estimated bumper footprint
+  onto the field and measures distances to other robots and tower bases.
+  It also tests projected bumper zones against field walls for pin candidates.
+  Without usable projections, robot and tower checks use pixel geometry.
+  Pin detection requires calibration.
+- The initial gap tolerance is 3 inches. Overlap above 65% of the smaller
+  footprint is ambiguous and cannot confirm or rearm a contact. These are
+  heuristics in `field_contact.py`, not official rule distances. A single
+  camera can misjudge raised mechanisms, elevated robots and severe occlusion.
+  Check these defaults against reviewed footage before relying on them.
+
 ## Regression tests
 
 Run `python -m unittest -v test_contact_events` with Python alone. For the full
-suite, run `python -m unittest -v test_contact_events test_playback` with
+suite, run `python -m unittest -v test_contact_events test_playback test_recovery` with
 NumPy and OpenCV installed. The playback tests generate a short MJPEG video
 and supply scripted boxes to the real tracker, geometry and rule loop.
 They require no model, network access, display or GPU. They test rule behavior
@@ -63,10 +90,10 @@ and cannot measure real detector precision or recall.
    compare alerts with referee-reviewed timestamps. Track false alerts per
    match, missed incidents, duplicate alerts, timing error and ID switches
    separately for each rule. Keep a set of unseen matches for comparisons.
-2. **Improve contact and pin evidence.** Use existing field projections and
-   motion history to compare bumper gaps, movement before contact and escape
-   routes near obstacles. Review near misses and occlusions before changing
-   thresholds. Preserve uncertainty when tracks disappear.
+2. **Validate contact and pin evidence.** Compare ID switches through
+   occlusions and near misses at different camera angles. Tune the gap
+   tolerance on reviewed footage. Next, analyze movement before contact and
+   escape routes near obstacles.
 3. **Expand review coverage.** Flag possible multi-robot blockades using
    available routes through the calibrated field. Show trajectories and
    short replay clips for referee review. Keep these candidates out of
