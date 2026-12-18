@@ -3,7 +3,7 @@ import glob
 import time
 
 import cv2
-import yt_dlp
+import math
 
 
 class VideoStream:
@@ -15,7 +15,6 @@ class VideoStream:
 
         project_dir = os.path.dirname(os.path.abspath(__file__))
         self.cache_dir = os.path.join(project_dir, "video_cache")
-        os.makedirs(self.cache_dir, exist_ok=True)
 
         cookie_path = os.path.join(project_dir, "youtube_cookies.txt")
 
@@ -58,7 +57,7 @@ class VideoStream:
                 }
             }
 
-        self.local_path = self._download_video()
+        self.local_path = os.path.abspath(url) if os.path.isfile(url) else self._download_video()
 
         self.cap = cv2.VideoCapture(self.local_path)
 
@@ -69,7 +68,7 @@ class VideoStream:
 
         self.fps = self.cap.get(cv2.CAP_PROP_FPS)
 
-        if self.fps is None or self.fps <= 0 or self.fps > 120:
+        if not self.fps or not math.isfinite(self.fps) or self.fps <= 0:
             self.fps = 30.0
 
         self.frame_delay = 1.0 / self.fps
@@ -93,6 +92,10 @@ class VideoStream:
 
     def _download_video(self):
         print("Preparing YouTube video...")
+
+        import yt_dlp
+
+        os.makedirs(self.cache_dir, exist_ok=True)
 
         with yt_dlp.YoutubeDL(self.ydl_opts) as ydl:
             info = ydl.extract_info(
@@ -251,8 +254,9 @@ class VideoStream:
             cv2.CAP_PROP_POS_MSEC
         )
 
-        if position_ms is None or position_ms < 0:
-            return 0.0
+        if not position_ms or not math.isfinite(position_ms) or position_ms < 0:
+            # Some OpenCV backends always return zero for POS_MSEC.
+            return max(0.0, self.cap.get(cv2.CAP_PROP_POS_FRAMES) - 1) / self.fps
 
         return position_ms / 1000.0
 
